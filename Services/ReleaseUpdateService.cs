@@ -119,9 +119,12 @@ public sealed class ReleaseUpdateService
 
         using HttpResponseMessage response = await _client.GetAsync(
             $"https://api.github.com/repos/{normalized}/releases/latest", cancellationToken);
-        if (response.StatusCode == System.Net.HttpStatusCode.Forbidden)
+        if (response.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.TooManyRequests)
         {
-            throw new HttpRequestException("GitHub-API-Ratenlimit erreicht. Bitte später erneut versuchen.", null, System.Net.HttpStatusCode.Forbidden);
+            throw new HttpRequestException(
+                "GitHub-API-Ratenlimit erreicht. Bitte später erneut versuchen.",
+                null,
+                response.StatusCode);
         }
 
         response.EnsureSuccessStatusCode();

@@ -158,8 +158,7 @@ Kronix/
 ├── Database/       SQLite access, schema management, backup and restore
 ├── docs/           README logo, social preview banner, and screenshots
 ├── Logging/        Application logging
-├── Media/          Application media assets
-├── Resources/      Icons, images, animation, and bundled sample database
+├── Resources/      Icons, images, styles, and bundled sample database
 ├── Tests/          xUnit tests for the data layer
 ├── Windows/        WPF views, dialogs, and export implementations
 ├── App.xaml        WPF application entry point and shared resources
@@ -173,7 +172,6 @@ Kronix/
 - [Microsoft.Data.Sqlite](https://www.nuget.org/packages/Microsoft.Data.Sqlite) for SQLite access
 - [ClosedXML](https://www.nuget.org/packages/ClosedXML) for Excel export
 - [PDFsharp-WPF](https://www.nuget.org/packages/PDFsharp-WPF) for PDF export
-- [WpfAnimatedGif](https://www.nuget.org/packages/WpfAnimatedGif) for animated UI assets
 
 PDFsharp 6.2.4 is MIT-licensed, which is compatible with Kronix's license.
 

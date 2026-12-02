@@ -487,6 +487,58 @@ public sealed class DatabaseHelperTests : IDisposable
         }
     }
 
+    [Fact]
+    public void ExecuteWithLockRetry_RetriesTransientBusyErrors_AndFailsImmediatelyOnNonLockErrors()
+    {
+        int busyAttempts = 0;
+        int value = DatabaseHelper.ExecuteWithLockRetry(() =>
+        {
+            busyAttempts++;
+            if (busyAttempts < 3)
+            {
+                throw new SqliteException("database is locked", 5);
+            }
+
+            return 42;
+        }, maxAttempts: 4, initialDelayMs: 1);
+
+        Assert.Equal(3, busyAttempts);
+        Assert.Equal(42, value);
+
+        int constraintAttempts = 0;
+        var error = Assert.Throws<SqliteException>(() =>
+            DatabaseHelper.ExecuteWithLockRetry<int>(() =>
+            {
+                constraintAttempts++;
+                throw new SqliteException("constraint failed", 19);
+            }, maxAttempts: 4, initialDelayMs: 1));
+
+        Assert.Equal(19, error.SqliteErrorCode);
+        Assert.Equal(1, constraintAttempts);
+    }
+
+    [Fact]
+    public void TryRead_SurvivesTransientBusyError_WithoutMarkingDatabaseUnavailable()
+    {
+        _database.SaveCustomer(new DatabaseHelper.Customer { ClientNumber = "1001", Company = "Acme" });
+        int attempts = 0;
+        bool ok = _database.TryRead(() =>
+        {
+            attempts++;
+            if (attempts == 1)
+            {
+                throw new SqliteException("database is locked", 5);
+            }
+
+            return _database.GetCustomerCount();
+        }, out int count);
+
+        Assert.True(ok);
+        Assert.Equal(2, attempts);
+        Assert.True(_database.IsDatabaseInitialized());
+        Assert.Equal(1, count);
+    }
+
     public void Dispose()
     {
         SqliteConnection.ClearAllPools();

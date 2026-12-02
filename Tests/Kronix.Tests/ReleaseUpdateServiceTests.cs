@@ -91,6 +91,16 @@ public class ReleaseUpdateServiceTests
         var array = new ReleaseUpdateService(arrayClient);
         await Assert.ThrowsAsync<InvalidDataException>(
             () => array.GetLatestVersionAsync("owner/repo", CancellationToken.None));
+
+        foreach (HttpStatusCode rateLimitStatus in new[] { HttpStatusCode.Forbidden, HttpStatusCode.TooManyRequests })
+        {
+            using var rateLimitClient = new HttpClient(new StubHandler(rateLimitStatus, ""));
+            var rateLimited = new ReleaseUpdateService(rateLimitClient);
+            HttpRequestException ex = await Assert.ThrowsAsync<HttpRequestException>(
+                () => rateLimited.GetLatestVersionAsync("owner/repo", CancellationToken.None));
+            Assert.Equal(rateLimitStatus, ex.StatusCode);
+            Assert.Contains("Ratenlimit", ex.Message);
+        }
     }
 
     private sealed class StubHandler(HttpStatusCode status, string body) : HttpMessageHandler

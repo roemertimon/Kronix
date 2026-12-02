@@ -1,8 +1,5 @@
-using System;
 using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media;
 
 namespace Kronix.Windows;
 
@@ -31,34 +28,7 @@ public partial class ExportOptionsWindow : Window
     }
 
     private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
-    {
-        if (e.ChangedButton == MouseButton.Left)
-        {
-            if (e.OriginalSource is Visual visual)
-            {
-                DependencyObject? current = visual;
-                while (current != null && current != this)
-                {
-                    if (current is System.Windows.Controls.Primitives.ButtonBase ||
-                        current is CheckBox ||
-                        current is RadioButton)
-                    {
-                        return;
-                    }
-
-                    current = VisualTreeHelper.GetParent(current);
-                }
-            }
-
-            try
-            {
-                DragMove();
-            }
-            catch (InvalidOperationException)
-            {
-            }
-        }
-    }
+        => DialogDragHelper.HandleMouseLeftButtonDown(this, e);
 
     protected override void OnKeyDown(KeyEventArgs e)
     {

@@ -24,37 +24,15 @@
       <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14" />
       <PackageReference Include="PDFsharp-WPF" Version="6.2.4" />
       <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
-
     </ItemGroup>
 
     <ItemGroup>
       <None Remove="Resources\Kronix_logo.jpg" />
       <None Remove="Resources\Kronix_logo_name.jpg" />
-      <None Remove="Resources\Kronix_animation.mp4" />
-      <Resource Include="Resources\Kronix_animation.mp4">
-        <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      </Resource>
-      <None Remove="Resources\Kronix_animation.gif" />
-      <Resource Include="Resources\Kronix_animation.gif">
-        <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      </Resource>
-      <None Remove="Resources\logo2.ico" />
-      <Resource Include="Resources\logo2.ico">
-        <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      </Resource>
       <None Remove="Resources\logo3.ico" />
-      <Resource Include="Resources\logo3.ico">
-        <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      </Resource>
-    </ItemGroup>
-
-    <ItemGroup>
-      <Resource Include="Resources\Kronix_logo.jpg">
-        <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      </Resource>
-      <Resource Include="Resources\Kronix_logo_name.jpg">
-        <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      </Resource>
+      <Resource Include="Resources\Kronix_logo.jpg" />
+      <Resource Include="Resources\Kronix_logo_name.jpg" />
+      <Resource Include="Resources\logo3.ico" />
     </ItemGroup>
 
     <!-- Local settings and databases never ship. Debug may copy an empty sample DB next to the build; publish never does. -->
@@ -69,13 +47,6 @@
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
             <CopyToPublishDirectory>Never</CopyToPublishDirectory>
         </Content>
-    </ItemGroup>
-
-    <ItemGroup>
-      <None Remove="Resources\clock.ico" />
-      <Resource Include="Resources\clock.ico">
-        <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-      </Resource>
     </ItemGroup>
 
     <ItemGroup>

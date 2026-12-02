@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Threading;
 using Microsoft.Data.Sqlite;
 using Kronix.Logging;
 
@@ -428,7 +429,7 @@ public class DatabaseHelper
 
         try
         {
-            result = read();
+            result = ExecuteWithLockRetry(read);
             return true;
         }
         catch (SqliteException ex)
@@ -505,32 +506,34 @@ public class DatabaseHelper
 
     public void DeleteCustomer(string clientNumber)
     {
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        using var transaction = connection.BeginTransaction();
-
-        using var countCommand = new SqliteCommand(
-            "SELECT COUNT(*) FROM TimeLogs WHERE ClientNumber = @number COLLATE NOCASE",
-            connection, transaction);
-        countCommand.Parameters.AddWithValue("@number", clientNumber.Trim());
-        int timeLogCount = Convert.ToInt32(countCommand.ExecuteScalar());
-        if (timeLogCount > 0)
+        ExecuteWithLockRetry(() =>
         {
-            string entryLabel = timeLogCount == 1 ? "Zeiteintrag" : "Zeiteinträge";
-            throw new InvalidOperationException(
-                $"Der Kunde kann nicht gelöscht werden, da ihm {timeLogCount} {entryLabel} zugeordnet sind. Löschen Sie zuerst alle zugehörigen Zeiteinträge.");
-        }
+            using var connection = OpenConnection();
+            using var transaction = connection.BeginTransaction();
 
-        using var deleteCommand = new SqliteCommand(
-            "DELETE FROM Customers WHERE ClientNumber = @number COLLATE NOCASE",
-            connection, transaction);
-        deleteCommand.Parameters.AddWithValue("@number", clientNumber.Trim());
-        if (deleteCommand.ExecuteNonQuery() != 1)
-        {
-            throw new InvalidOperationException("Der Kunde wurde nicht gefunden.");
-        }
+            using var countCommand = new SqliteCommand(
+                "SELECT COUNT(*) FROM TimeLogs WHERE ClientNumber = @number COLLATE NOCASE",
+                connection, transaction);
+            countCommand.Parameters.AddWithValue("@number", clientNumber.Trim());
+            int timeLogCount = Convert.ToInt32(countCommand.ExecuteScalar());
+            if (timeLogCount > 0)
+            {
+                string entryLabel = timeLogCount == 1 ? "Zeiteintrag" : "Zeiteinträge";
+                throw new InvalidOperationException(
+                    $"Der Kunde kann nicht gelöscht werden, da ihm {timeLogCount} {entryLabel} zugeordnet sind. Löschen Sie zuerst alle zugehörigen Zeiteinträge.");
+            }
 
-        transaction.Commit();
+            using var deleteCommand = new SqliteCommand(
+                "DELETE FROM Customers WHERE ClientNumber = @number COLLATE NOCASE",
+                connection, transaction);
+            deleteCommand.Parameters.AddWithValue("@number", clientNumber.Trim());
+            if (deleteCommand.ExecuteNonQuery() != 1)
+            {
+                throw new InvalidOperationException("Der Kunde wurde nicht gefunden.");
+            }
+
+            transaction.Commit();
+        });
     }
 
     public void SaveCustomer(Customer customer, string? originalClientNumber = null)
@@ -540,40 +543,42 @@ public class DatabaseHelper
             throw new ArgumentException("Die Kundennummer darf nicht leer sein.", nameof(customer));
         }
 
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        if (!string.IsNullOrWhiteSpace(originalClientNumber))
+        ExecuteWithLockRetry(() =>
         {
-            using var transaction = connection.BeginTransaction();
-            using var updateCustomer = new SqliteCommand(
-                @"UPDATE Customers SET ClientNumber = @number, FirstName = @firstName, LastName = @lastName,
-                    Company = @company, Street = @street, PostalCode = @postalCode, City = @city, PhoneNumber = @phone,
-                    HourlyRate = @hourlyRate
-                  WHERE ClientNumber = @original",
-                connection, transaction);
-            AddCustomerParameters(updateCustomer, customer);
-            updateCustomer.Parameters.AddWithValue("@original", originalClientNumber.Trim());
-            if (updateCustomer.ExecuteNonQuery() != 1)
+            using var connection = OpenConnection();
+            if (!string.IsNullOrWhiteSpace(originalClientNumber))
             {
-                throw new InvalidOperationException("Der Kunde wurde nicht gefunden.");
+                using var transaction = connection.BeginTransaction();
+                using var updateCustomer = new SqliteCommand(
+                    @"UPDATE Customers SET ClientNumber = @number, FirstName = @firstName, LastName = @lastName,
+                        Company = @company, Street = @street, PostalCode = @postalCode, City = @city, PhoneNumber = @phone,
+                        HourlyRate = @hourlyRate
+                      WHERE ClientNumber = @original",
+                    connection, transaction);
+                AddCustomerParameters(updateCustomer, customer);
+                updateCustomer.Parameters.AddWithValue("@original", originalClientNumber.Trim());
+                if (updateCustomer.ExecuteNonQuery() != 1)
+                {
+                    throw new InvalidOperationException("Der Kunde wurde nicht gefunden.");
+                }
+
+                using var updateLogs = new SqliteCommand(
+                    "UPDATE TimeLogs SET ClientNumber = @number WHERE ClientNumber = @original COLLATE NOCASE",
+                    connection, transaction);
+                updateLogs.Parameters.AddWithValue("@number", customer.ClientNumber.Trim());
+                updateLogs.Parameters.AddWithValue("@original", originalClientNumber.Trim());
+                updateLogs.ExecuteNonQuery();
+                transaction.Commit();
+                return;
             }
 
-            using var updateLogs = new SqliteCommand(
-                "UPDATE TimeLogs SET ClientNumber = @number WHERE ClientNumber = @original COLLATE NOCASE",
-                connection, transaction);
-            updateLogs.Parameters.AddWithValue("@number", customer.ClientNumber.Trim());
-            updateLogs.Parameters.AddWithValue("@original", originalClientNumber.Trim());
-            updateLogs.ExecuteNonQuery();
-            transaction.Commit();
-            return;
-        }
-
-        using var command = new SqliteCommand(
-            @"INSERT INTO Customers (ClientNumber, FirstName, LastName, Company, Street, PostalCode, City, PhoneNumber, HourlyRate)
-              VALUES (@number, @firstName, @lastName, @company, @street, @postalCode, @city, @phone, @hourlyRate)",
-            connection);
-        AddCustomerParameters(command, customer);
-        command.ExecuteNonQuery();
+            using var command = new SqliteCommand(
+                @"INSERT INTO Customers (ClientNumber, FirstName, LastName, Company, Street, PostalCode, City, PhoneNumber, HourlyRate)
+                  VALUES (@number, @firstName, @lastName, @company, @street, @postalCode, @city, @phone, @hourlyRate)",
+                connection);
+            AddCustomerParameters(command, customer);
+            command.ExecuteNonQuery();
+        });
     }
 
     public int GetCustomerCount()
@@ -849,22 +854,24 @@ public class DatabaseHelper
     {
         startTime = TruncateToMinute(startTime);
         DateTime startTimeUtc = startInstant?.UtcDateTime ?? ConvertLocalTimeToUtc(startTime);
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        employeeNumber = RequireEmployeeNumber(connection, employeeNumber);
-        const string insertQuery = @"INSERT INTO TimeLogs
-            (ClientNumber, StartTime, EndTime, Notes, EmployeeNumber, WorkstationId, StartTimeUtc)
-            VALUES (@clientNumber, @startTime, NULL, @notes, @employeeNumber, @workstation, @startTimeUtc)";
-        using SqliteCommand command = new SqliteCommand(insertQuery, connection);
-        command.Parameters.AddWithValue("@clientNumber", clientNumber);
-        command.Parameters.AddWithValue("@startTime", startTime.ToString("yyyy-MM-dd HH:mm:ss"));
-        command.Parameters.AddWithValue("@notes", (object?)notes ?? DBNull.Value);
-        command.Parameters.AddWithValue("@employeeNumber", employeeNumber);
-        command.Parameters.AddWithValue("@workstation", _workstationId);
-        command.Parameters.AddWithValue("@startTimeUtc", FormatUtcTimestamp(startTimeUtc));
-        command.ExecuteNonQuery();
-        using var idCommand = new SqliteCommand("SELECT last_insert_rowid()", connection);
-        int timeLogId = Convert.ToInt32(idCommand.ExecuteScalar());
+        int timeLogId = ExecuteWithLockRetry(() =>
+        {
+            using var connection = OpenConnection();
+            string resolvedEmployee = RequireEmployeeNumber(connection, employeeNumber);
+            const string insertQuery = @"INSERT INTO TimeLogs
+                (ClientNumber, StartTime, EndTime, Notes, EmployeeNumber, WorkstationId, StartTimeUtc)
+                VALUES (@clientNumber, @startTime, NULL, @notes, @employeeNumber, @workstation, @startTimeUtc)";
+            using SqliteCommand command = new SqliteCommand(insertQuery, connection);
+            command.Parameters.AddWithValue("@clientNumber", clientNumber);
+            command.Parameters.AddWithValue("@startTime", startTime.ToString("yyyy-MM-dd HH:mm:ss"));
+            command.Parameters.AddWithValue("@notes", (object?)notes ?? DBNull.Value);
+            command.Parameters.AddWithValue("@employeeNumber", resolvedEmployee);
+            command.Parameters.AddWithValue("@workstation", _workstationId);
+            command.Parameters.AddWithValue("@startTimeUtc", FormatUtcTimestamp(startTimeUtc));
+            command.ExecuteNonQuery();
+            using var idCommand = new SqliteCommand("SELECT last_insert_rowid()", connection);
+            return Convert.ToInt32(idCommand.ExecuteScalar());
+        });
         _hasActiveTimeLog = true;
         AppLogger.Information("timelog.started", "A time-tracking entry was started.");
         return timeLogId;
@@ -896,24 +903,26 @@ public class DatabaseHelper
             new DateTimeOffset(endTimeUtc, TimeSpan.Zero));
         endTimeUtc = normalizedEndInstant.UtcDateTime;
         endTime = normalizedEndInstant.LocalDateTime;
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        employeeNumber = RequireEmployeeNumber(connection, employeeNumber);
-        using var command = new SqliteCommand(
-            @"INSERT INTO TimeLogs
-              (ClientNumber, StartTime, EndTime, Notes, EmployeeNumber, StartTimeUtc, EndTimeUtc)
-              VALUES (@clientNumber, @startTime, @endTime, @notes, @employeeNumber, @startTimeUtc, @endTimeUtc)",
-            connection);
-        command.Parameters.AddWithValue("@clientNumber", clientNumber.Trim());
-        command.Parameters.AddWithValue("@startTime", startTime.ToString("yyyy-MM-dd HH:mm:ss"));
-        command.Parameters.AddWithValue("@endTime", endTime.ToString("yyyy-MM-dd HH:mm:ss"));
-        command.Parameters.AddWithValue("@notes", (object?)notes ?? DBNull.Value);
-        command.Parameters.AddWithValue("@employeeNumber", employeeNumber);
-        command.Parameters.AddWithValue("@startTimeUtc", FormatUtcTimestamp(startTimeUtc));
-        command.Parameters.AddWithValue("@endTimeUtc", FormatUtcTimestamp(endTimeUtc));
-        command.ExecuteNonQuery();
-        using var idCommand = new SqliteCommand("SELECT last_insert_rowid()", connection);
-        return Convert.ToInt32(idCommand.ExecuteScalar());
+        return ExecuteWithLockRetry(() =>
+        {
+            using var connection = OpenConnection();
+            string resolvedEmployee = RequireEmployeeNumber(connection, employeeNumber);
+            using var command = new SqliteCommand(
+                @"INSERT INTO TimeLogs
+                  (ClientNumber, StartTime, EndTime, Notes, EmployeeNumber, StartTimeUtc, EndTimeUtc)
+                  VALUES (@clientNumber, @startTime, @endTime, @notes, @employeeNumber, @startTimeUtc, @endTimeUtc)",
+                connection);
+            command.Parameters.AddWithValue("@clientNumber", clientNumber.Trim());
+            command.Parameters.AddWithValue("@startTime", startTime.ToString("yyyy-MM-dd HH:mm:ss"));
+            command.Parameters.AddWithValue("@endTime", endTime.ToString("yyyy-MM-dd HH:mm:ss"));
+            command.Parameters.AddWithValue("@notes", (object?)notes ?? DBNull.Value);
+            command.Parameters.AddWithValue("@employeeNumber", resolvedEmployee);
+            command.Parameters.AddWithValue("@startTimeUtc", FormatUtcTimestamp(startTimeUtc));
+            command.Parameters.AddWithValue("@endTimeUtc", FormatUtcTimestamp(endTimeUtc));
+            command.ExecuteNonQuery();
+            using var idCommand = new SqliteCommand("SELECT last_insert_rowid()", connection);
+            return Convert.ToInt32(idCommand.ExecuteScalar());
+        });
     }
 
     public DateTime UpdateOpenTimeLogStartTime(int timeLogId, DateTime startTime, string? notes = null)
@@ -925,81 +934,88 @@ public class DatabaseHelper
 
         startTime = TruncateToMinute(startTime);
         DateTime startTimeUtc = ConvertLocalTimeToUtc(startTime);
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        using var transaction = connection.BeginTransaction();
-        using var command = new SqliteCommand(
-            "UPDATE TimeLogs SET StartTime = @startTime, StartTimeUtc = @startTimeUtc, Notes = COALESCE(@notes, Notes) WHERE Id = @id AND EndTime IS NULL",
-            connection, transaction);
-        command.Parameters.AddWithValue("@id", timeLogId);
-        command.Parameters.AddWithValue("@startTime", startTime.ToString("yyyy-MM-dd HH:mm:ss"));
-        command.Parameters.AddWithValue("@startTimeUtc", FormatUtcTimestamp(startTimeUtc));
-        command.Parameters.AddWithValue("@notes", (object?)notes ?? DBNull.Value);
-        if (command.ExecuteNonQuery() != 1)
+        ExecuteWithLockRetry(() =>
         {
-            throw new InvalidOperationException("Der laufende Zeiteintrag wurde nicht gefunden.");
-        }
+            using var connection = OpenConnection();
+            using var transaction = connection.BeginTransaction();
+            using var command = new SqliteCommand(
+                "UPDATE TimeLogs SET StartTime = @startTime, StartTimeUtc = @startTimeUtc, Notes = COALESCE(@notes, Notes) WHERE Id = @id AND EndTime IS NULL",
+                connection, transaction);
+            command.Parameters.AddWithValue("@id", timeLogId);
+            command.Parameters.AddWithValue("@startTime", startTime.ToString("yyyy-MM-dd HH:mm:ss"));
+            command.Parameters.AddWithValue("@startTimeUtc", FormatUtcTimestamp(startTimeUtc));
+            command.Parameters.AddWithValue("@notes", (object?)notes ?? DBNull.Value);
+            if (command.ExecuteNonQuery() != 1)
+            {
+                throw new InvalidOperationException("Der laufende Zeiteintrag wurde nicht gefunden.");
+            }
 
-        transaction.Commit();
+            transaction.Commit();
+        });
         return startTimeUtc;
     }
 
     public bool StopTimeLog(int timeLogId, DateTime endTime, DateTimeOffset? endInstant = null)
     {
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-
-        using var transaction = connection.BeginTransaction();
-        using var selectCommand = new SqliteCommand(
-            "SELECT StartTime, StartTimeUtc FROM TimeLogs WHERE Id = @id AND EndTime IS NULL",
-            connection,
-            transaction);
-        selectCommand.Parameters.AddWithValue("@id", timeLogId);
-        using SqliteDataReader reader = selectCommand.ExecuteReader();
-        if (!reader.Read() ||
-            !DateTime.TryParse(reader.GetString(0), CultureInfo.InvariantCulture,
-                DateTimeStyles.None, out DateTime startTime))
+        bool updated = ExecuteWithLockRetry(() =>
         {
-            return false;
-        }
+            using var connection = OpenConnection();
 
-        DateTime? startTimeUtc = reader.IsDBNull(1) ? null : ParseUtcTimestamp(reader.GetString(1));
-        reader.Close();
-
-        string? endTimeUtc = null;
-        if (startTimeUtc is DateTime exactStartTimeUtc)
-        {
-            DateTimeOffset actualEndInstant = endInstant ?? new DateTimeOffset(endTime);
-            if (actualEndInstant.UtcDateTime < exactStartTimeUtc)
+            using var transaction = connection.BeginTransaction();
+            using var selectCommand = new SqliteCommand(
+                "SELECT StartTime, StartTimeUtc FROM TimeLogs WHERE Id = @id AND EndTime IS NULL",
+                connection,
+                transaction);
+            selectCommand.Parameters.AddWithValue("@id", timeLogId);
+            using SqliteDataReader reader = selectCommand.ExecuteReader();
+            if (!reader.Read() ||
+                !DateTime.TryParse(reader.GetString(0), CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out DateTime startTime))
             {
-                throw new ArgumentException("Die Endzeit darf nicht vor der Startzeit liegen.", nameof(endTime));
+                return false;
             }
 
-            DateTimeOffset normalizedEndInstant = RoundEndTime(
-                new DateTimeOffset(exactStartTimeUtc, TimeSpan.Zero), actualEndInstant);
-            endTime = normalizedEndInstant.LocalDateTime;
-            endTimeUtc = FormatUtcTimestamp(normalizedEndInstant.UtcDateTime);
-        }
-        else
-        {
-            if (endTime < startTime)
+            DateTime? startTimeUtc = reader.IsDBNull(1) ? null : ParseUtcTimestamp(reader.GetString(1));
+            reader.Close();
+
+            DateTime resolvedEndTime = endTime;
+            string? endTimeUtc = null;
+            if (startTimeUtc is DateTime exactStartTimeUtc)
             {
-                throw new ArgumentException("Die Endzeit darf nicht vor der Startzeit liegen.", nameof(endTime));
+                DateTimeOffset actualEndInstant = endInstant ?? new DateTimeOffset(resolvedEndTime);
+                if (actualEndInstant.UtcDateTime < exactStartTimeUtc)
+                {
+                    throw new ArgumentException("Die Endzeit darf nicht vor der Startzeit liegen.", nameof(endTime));
+                }
+
+                DateTimeOffset normalizedEndInstant = RoundEndTime(
+                    new DateTimeOffset(exactStartTimeUtc, TimeSpan.Zero), actualEndInstant);
+                resolvedEndTime = normalizedEndInstant.LocalDateTime;
+                endTimeUtc = FormatUtcTimestamp(normalizedEndInstant.UtcDateTime);
+            }
+            else
+            {
+                if (resolvedEndTime < startTime)
+                {
+                    throw new ArgumentException("Die Endzeit darf nicht vor der Startzeit liegen.", nameof(endTime));
+                }
+
+                resolvedEndTime = RoundEndTime(startTime, resolvedEndTime);
             }
 
-            endTime = RoundEndTime(startTime, endTime);
-        }
+            const string updateQuery = @"
+                UPDATE TimeLogs 
+                SET EndTime = @endTime, EndTimeUtc = @endTimeUtc
+                WHERE Id = @id AND EndTime IS NULL";
+            using SqliteCommand command = new SqliteCommand(updateQuery, connection, transaction);
+            command.Parameters.AddWithValue("@id", timeLogId);
+            command.Parameters.AddWithValue("@endTime", resolvedEndTime.ToString("yyyy-MM-dd HH:mm:ss"));
+            command.Parameters.AddWithValue("@endTimeUtc", (object?)endTimeUtc ?? DBNull.Value);
+            bool result = command.ExecuteNonQuery() == 1;
+            transaction.Commit();
+            return result;
+        });
 
-        const string updateQuery = @"
-            UPDATE TimeLogs 
-            SET EndTime = @endTime, EndTimeUtc = @endTimeUtc
-            WHERE Id = @id AND EndTime IS NULL";
-        using SqliteCommand command = new SqliteCommand(updateQuery, connection, transaction);
-        command.Parameters.AddWithValue("@id", timeLogId);
-        command.Parameters.AddWithValue("@endTime", endTime.ToString("yyyy-MM-dd HH:mm:ss"));
-        command.Parameters.AddWithValue("@endTimeUtc", (object?)endTimeUtc ?? DBNull.Value);
-        bool updated = command.ExecuteNonQuery() == 1;
-        transaction.Commit();
         if (updated)
         {
             _hasActiveTimeLog = false;
@@ -1029,77 +1045,81 @@ public class DatabaseHelper
         string? employeeNumber,
         string workstationId)
     {
-        using var connection = new SqliteConnection(connectionString);
-        connection.Open();
-        using var transaction = connection.BeginTransaction();
-        using var selectCommand = new SqliteCommand(
-            @"SELECT Id, StartTime, StartTimeUtc FROM TimeLogs
-              WHERE EndTime IS NULL
-                AND (WorkstationId = @workstation OR
-                     (WorkstationId IS NULL AND EmployeeNumber = @employee COLLATE NOCASE))",
-            connection,
-            transaction);
-        selectCommand.Parameters.AddWithValue("@workstation", workstationId);
-        selectCommand.Parameters.AddWithValue("@employee", (object?)employeeNumber ?? DBNull.Value);
-        var openEntries = new List<(int Id, DateTime StartTime, DateTime? StartTimeUtc)>();
-        using (var reader = selectCommand.ExecuteReader())
+        int updatedCount = ExecuteWithLockRetry(() =>
         {
-            while (reader.Read())
+            using var connection = OpenConnection(connectionString);
+            using var transaction = connection.BeginTransaction();
+            using var selectCommand = new SqliteCommand(
+                @"SELECT Id, StartTime, StartTimeUtc FROM TimeLogs
+                  WHERE EndTime IS NULL
+                    AND (WorkstationId = @workstation OR
+                         (WorkstationId IS NULL AND EmployeeNumber = @employee COLLATE NOCASE))",
+                connection,
+                transaction);
+            selectCommand.Parameters.AddWithValue("@workstation", workstationId);
+            selectCommand.Parameters.AddWithValue("@employee", (object?)employeeNumber ?? DBNull.Value);
+            var openEntries = new List<(int Id, DateTime StartTime, DateTime? StartTimeUtc)>();
+            using (var reader = selectCommand.ExecuteReader())
             {
-                if (DateTime.TryParse(reader.GetString(1), CultureInfo.InvariantCulture,
-                        DateTimeStyles.None, out DateTime startTime))
+                while (reader.Read())
                 {
-                    DateTime? startTimeUtc = reader.IsDBNull(2) ? null : ParseUtcTimestamp(reader.GetString(2));
-                    openEntries.Add((reader.GetInt32(0), startTime, startTimeUtc));
+                    if (DateTime.TryParse(reader.GetString(1), CultureInfo.InvariantCulture,
+                            DateTimeStyles.None, out DateTime startTime))
+                    {
+                        DateTime? startTimeUtc = reader.IsDBNull(2) ? null : ParseUtcTimestamp(reader.GetString(2));
+                        openEntries.Add((reader.GetInt32(0), startTime, startTimeUtc));
+                    }
+                    else
+                    {
+                        throw new InvalidDataException(
+                            $"Open time entry {reader.GetInt32(0)} has an invalid start time.");
+                    }
+                }
+            }
+
+            using var updateCommand = new SqliteCommand(
+                "UPDATE TimeLogs SET EndTime = @endTime, EndTimeUtc = @endTimeUtc WHERE Id = @id AND EndTime IS NULL",
+                connection,
+                transaction);
+            var idParameter = updateCommand.Parameters.Add("@id", SqliteType.Integer);
+            var endTimeParameter = updateCommand.Parameters.Add("@endTime", SqliteType.Text);
+            var endTimeUtcParameter = updateCommand.Parameters.Add("@endTimeUtc", SqliteType.Text);
+            int count = 0;
+            foreach ((int id, DateTime startTime, DateTime? startTimeUtc) in openEntries)
+            {
+                idParameter.Value = id;
+                DateTime safeEndTime;
+                if (startTimeUtc is DateTime exactStartTimeUtc)
+                {
+                    if (endInstant.UtcDateTime < exactStartTimeUtc)
+                    {
+                        safeEndTime = startTime;
+                        endTimeUtcParameter.Value = FormatUtcTimestamp(exactStartTimeUtc);
+                    }
+                    else
+                    {
+                        DateTimeOffset normalizedEndInstant = RoundEndTime(
+                            new DateTimeOffset(exactStartTimeUtc, TimeSpan.Zero), endInstant);
+                        safeEndTime = normalizedEndInstant.LocalDateTime;
+                        endTimeUtcParameter.Value = FormatUtcTimestamp(normalizedEndInstant.UtcDateTime);
+                    }
                 }
                 else
                 {
-                    throw new InvalidDataException(
-                        $"Open time entry {reader.GetInt32(0)} has an invalid start time.");
+                    safeEndTime = endTime < startTime
+                        ? startTime
+                        : RoundEndTime(startTime, endTime);
+                    endTimeUtcParameter.Value = DBNull.Value;
                 }
-            }
-        }
 
-        using var updateCommand = new SqliteCommand(
-            "UPDATE TimeLogs SET EndTime = @endTime, EndTimeUtc = @endTimeUtc WHERE Id = @id AND EndTime IS NULL",
-            connection,
-            transaction);
-        var idParameter = updateCommand.Parameters.Add("@id", SqliteType.Integer);
-        var endTimeParameter = updateCommand.Parameters.Add("@endTime", SqliteType.Text);
-        var endTimeUtcParameter = updateCommand.Parameters.Add("@endTimeUtc", SqliteType.Text);
-        int updatedCount = 0;
-        foreach ((int id, DateTime startTime, DateTime? startTimeUtc) in openEntries)
-        {
-            idParameter.Value = id;
-            DateTime safeEndTime;
-            if (startTimeUtc is DateTime exactStartTimeUtc)
-            {
-                if (endInstant.UtcDateTime < exactStartTimeUtc)
-                {
-                    safeEndTime = startTime;
-                    endTimeUtcParameter.Value = FormatUtcTimestamp(exactStartTimeUtc);
-                }
-                else
-                {
-                    DateTimeOffset normalizedEndInstant = RoundEndTime(
-                        new DateTimeOffset(exactStartTimeUtc, TimeSpan.Zero), endInstant);
-                    safeEndTime = normalizedEndInstant.LocalDateTime;
-                    endTimeUtcParameter.Value = FormatUtcTimestamp(normalizedEndInstant.UtcDateTime);
-                }
-            }
-            else
-            {
-                safeEndTime = endTime < startTime
-                    ? startTime
-                    : RoundEndTime(startTime, endTime);
-                endTimeUtcParameter.Value = DBNull.Value;
+                endTimeParameter.Value = safeEndTime.ToString("yyyy-MM-dd HH:mm:ss");
+                count += updateCommand.ExecuteNonQuery();
             }
 
-            endTimeParameter.Value = safeEndTime.ToString("yyyy-MM-dd HH:mm:ss");
-            updatedCount += updateCommand.ExecuteNonQuery();
-        }
+            transaction.Commit();
+            return count;
+        });
 
-        transaction.Commit();
         if (updatedCount > 0)
         {
             AppLogger.Warning("timelog.recovered", $"Closed {updatedCount} unfinished time log(s).");
@@ -1110,32 +1130,36 @@ public class DatabaseHelper
 
     public void UpdateOpenTimeLogNotes(int timeLogId, string notes)
     {
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        using var command = new SqliteCommand(
-            "UPDATE TimeLogs SET Notes = @notes WHERE Id = @id AND EndTime IS NULL",
-            connection);
-        command.Parameters.AddWithValue("@id", timeLogId);
-        command.Parameters.AddWithValue("@notes", string.IsNullOrWhiteSpace(notes) ? DBNull.Value : notes.Trim());
-        if (command.ExecuteNonQuery() != 1)
+        ExecuteWithLockRetry(() =>
         {
-            throw new InvalidOperationException("Der laufende Zeiteintrag wurde nicht gefunden.");
-        }
+            using var connection = OpenConnection();
+            using var command = new SqliteCommand(
+                "UPDATE TimeLogs SET Notes = @notes WHERE Id = @id AND EndTime IS NULL",
+                connection);
+            command.Parameters.AddWithValue("@id", timeLogId);
+            command.Parameters.AddWithValue("@notes", string.IsNullOrWhiteSpace(notes) ? DBNull.Value : notes.Trim());
+            if (command.ExecuteNonQuery() != 1)
+            {
+                throw new InvalidOperationException("Der laufende Zeiteintrag wurde nicht gefunden.");
+            }
+        });
     }
 
     public void UpdateTimeLogBilled(int timeLogId, bool isBilled)
     {
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        using var command = new SqliteCommand(
-            "UPDATE TimeLogs SET IsBilled = @isBilled WHERE Id = @id",
-            connection);
-        command.Parameters.AddWithValue("@id", timeLogId);
-        command.Parameters.AddWithValue("@isBilled", isBilled ? 1 : 0);
-        if (command.ExecuteNonQuery() != 1)
+        ExecuteWithLockRetry(() =>
         {
-            throw new InvalidOperationException($"Time log {timeLogId} was not found.");
-        }
+            using var connection = OpenConnection();
+            using var command = new SqliteCommand(
+                "UPDATE TimeLogs SET IsBilled = @isBilled WHERE Id = @id",
+                connection);
+            command.Parameters.AddWithValue("@id", timeLogId);
+            command.Parameters.AddWithValue("@isBilled", isBilled ? 1 : 0);
+            if (command.ExecuteNonQuery() != 1)
+            {
+                throw new InvalidOperationException($"Time log {timeLogId} was not found.");
+            }
+        });
     }
 
     public void MarkTimeLogsBilled(IEnumerable<int> timeLogIds)
@@ -1152,26 +1176,28 @@ public class DatabaseHelper
             return;
         }
 
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        using SqliteTransaction transaction = connection.BeginTransaction();
-        using var command = new SqliteCommand(
-            "UPDATE TimeLogs SET IsBilled = @isBilled WHERE Id = @id",
-            connection,
-            transaction);
-        command.Parameters.AddWithValue("@isBilled", isBilled ? 1 : 0);
-        SqliteParameter idParameter = command.Parameters.Add("@id", SqliteType.Integer);
-
-        foreach (int id in ids)
+        ExecuteWithLockRetry(() =>
         {
-            idParameter.Value = id;
-            if (command.ExecuteNonQuery() != 1)
-            {
-                throw new InvalidOperationException($"Time log {id} was not found.");
-            }
-        }
+            using var connection = OpenConnection();
+            using SqliteTransaction transaction = connection.BeginTransaction();
+            using var command = new SqliteCommand(
+                "UPDATE TimeLogs SET IsBilled = @isBilled WHERE Id = @id",
+                connection,
+                transaction);
+            command.Parameters.AddWithValue("@isBilled", isBilled ? 1 : 0);
+            SqliteParameter idParameter = command.Parameters.Add("@id", SqliteType.Integer);
 
-        transaction.Commit();
+            foreach (int id in ids)
+            {
+                idParameter.Value = id;
+                if (command.ExecuteNonQuery() != 1)
+                {
+                    throw new InvalidOperationException($"Time log {id} was not found.");
+                }
+            }
+
+            transaction.Commit();
+        });
     }
 
     public void UpdateTimeLog(int timeLogId, string clientNumber, DateTime startTime, DateTime endTime, string? notes = null)
@@ -1199,39 +1225,43 @@ public class DatabaseHelper
             new DateTimeOffset(endTimeUtc, TimeSpan.Zero));
         endTimeUtc = normalizedEndInstant.UtcDateTime;
         endTime = normalizedEndInstant.LocalDateTime;
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        using var command = new SqliteCommand(
-            @"UPDATE TimeLogs
-              SET ClientNumber = @clientNumber, StartTime = @startTime, EndTime = @endTime,
-                  StartTimeUtc = @startTimeUtc, EndTimeUtc = @endTimeUtc, Notes = @notes
-              WHERE Id = @id AND EndTime IS NOT NULL",
-            connection);
-        command.Parameters.AddWithValue("@id", timeLogId);
-        command.Parameters.AddWithValue("@clientNumber", clientNumber.Trim());
-        command.Parameters.AddWithValue("@startTime", startTime.ToString("yyyy-MM-dd HH:mm:ss"));
-        command.Parameters.AddWithValue("@endTime", endTime.ToString("yyyy-MM-dd HH:mm:ss"));
-        command.Parameters.AddWithValue("@startTimeUtc", FormatUtcTimestamp(startTimeUtc));
-        command.Parameters.AddWithValue("@endTimeUtc", FormatUtcTimestamp(endTimeUtc));
-        command.Parameters.AddWithValue("@notes", (object?)notes ?? DBNull.Value);
-        if (command.ExecuteNonQuery() != 1)
+        ExecuteWithLockRetry(() =>
         {
-            throw new InvalidOperationException("Der Eintrag wurde nicht gefunden oder die Zeiterfassung läuft noch.");
-        }
+            using var connection = OpenConnection();
+            using var command = new SqliteCommand(
+                @"UPDATE TimeLogs
+                  SET ClientNumber = @clientNumber, StartTime = @startTime, EndTime = @endTime,
+                      StartTimeUtc = @startTimeUtc, EndTimeUtc = @endTimeUtc, Notes = @notes
+                  WHERE Id = @id AND EndTime IS NOT NULL",
+                connection);
+            command.Parameters.AddWithValue("@id", timeLogId);
+            command.Parameters.AddWithValue("@clientNumber", clientNumber.Trim());
+            command.Parameters.AddWithValue("@startTime", startTime.ToString("yyyy-MM-dd HH:mm:ss"));
+            command.Parameters.AddWithValue("@endTime", endTime.ToString("yyyy-MM-dd HH:mm:ss"));
+            command.Parameters.AddWithValue("@startTimeUtc", FormatUtcTimestamp(startTimeUtc));
+            command.Parameters.AddWithValue("@endTimeUtc", FormatUtcTimestamp(endTimeUtc));
+            command.Parameters.AddWithValue("@notes", (object?)notes ?? DBNull.Value);
+            if (command.ExecuteNonQuery() != 1)
+            {
+                throw new InvalidOperationException("Der Eintrag wurde nicht gefunden oder die Zeiterfassung läuft noch.");
+            }
+        });
     }
 
     public void DeleteTimeLog(int timeLogId)
     {
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        using var command = new SqliteCommand(
-            "DELETE FROM TimeLogs WHERE Id = @id AND EndTime IS NOT NULL",
-            connection);
-        command.Parameters.AddWithValue("@id", timeLogId);
-        if (command.ExecuteNonQuery() != 1)
+        ExecuteWithLockRetry(() =>
         {
-            throw new InvalidOperationException("Der Eintrag wurde nicht gefunden oder die Zeiterfassung läuft noch.");
-        }
+            using var connection = OpenConnection();
+            using var command = new SqliteCommand(
+                "DELETE FROM TimeLogs WHERE Id = @id AND EndTime IS NOT NULL",
+                connection);
+            command.Parameters.AddWithValue("@id", timeLogId);
+            if (command.ExecuteNonQuery() != 1)
+            {
+                throw new InvalidOperationException("Der Eintrag wurde nicht gefunden oder die Zeiterfassung läuft noch.");
+            }
+        });
     }
 
     public void DeleteTimeLogs(IReadOnlyCollection<int> timeLogIds)
@@ -1242,26 +1272,28 @@ public class DatabaseHelper
             throw new ArgumentException("Es wurden keine Zeiteinträge zum Löschen ausgewählt.", nameof(timeLogIds));
         }
 
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        using var transaction = connection.BeginTransaction();
-        using var command = new SqliteCommand(
-            "DELETE FROM TimeLogs WHERE Id = @id AND EndTime IS NOT NULL",
-            connection,
-            transaction);
-        var idParameter = command.Parameters.Add("@id", SqliteType.Integer);
-
-        foreach (int id in distinctIds)
+        ExecuteWithLockRetry(() =>
         {
-            idParameter.Value = id;
-            if (command.ExecuteNonQuery() != 1)
-            {
-                throw new InvalidOperationException(
-                    "Mindestens ein ausgewählter Zeiteintrag wurde nicht gefunden oder die Zeiterfassung läuft noch. Es wurden keine Einträge gelöscht.");
-            }
-        }
+            using var connection = OpenConnection();
+            using var transaction = connection.BeginTransaction();
+            using var command = new SqliteCommand(
+                "DELETE FROM TimeLogs WHERE Id = @id AND EndTime IS NOT NULL",
+                connection,
+                transaction);
+            var idParameter = command.Parameters.Add("@id", SqliteType.Integer);
 
-        transaction.Commit();
+            foreach (int id in distinctIds)
+            {
+                idParameter.Value = id;
+                if (command.ExecuteNonQuery() != 1)
+                {
+                    throw new InvalidOperationException(
+                        "Mindestens ein ausgewählter Zeiteintrag wurde nicht gefunden oder die Zeiterfassung läuft noch. Es wurden keine Einträge gelöscht.");
+                }
+            }
+
+            transaction.Commit();
+        });
     }
 
     // Method to retrieve all time logs for a specific client
@@ -1492,43 +1524,46 @@ public class DatabaseHelper
         }
 
         string number = employee.EmployeeNumber.Trim();
-        string? renamedFrom = null;
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        using var transaction = connection.BeginTransaction();
-
-        if (!string.IsNullOrWhiteSpace(originalEmployeeNumber))
+        string? renamedFrom = ExecuteWithLockRetry(() =>
         {
-            using var updateEmployee = new SqliteCommand(
-                @"UPDATE Employees SET EmployeeNumber = @number, FirstName = @firstName, LastName = @lastName
-                  WHERE EmployeeNumber = @original COLLATE NOCASE",
-                connection, transaction);
-            AddEmployeeParameters(updateEmployee, employee, number);
-            updateEmployee.Parameters.AddWithValue("@original", originalEmployeeNumber.Trim());
-            if (updateEmployee.ExecuteNonQuery() != 1)
+            string? renamed = null;
+            using var connection = OpenConnection();
+            using var transaction = connection.BeginTransaction();
+
+            if (!string.IsNullOrWhiteSpace(originalEmployeeNumber))
             {
-                throw new InvalidOperationException("Der Mitarbeiter wurde nicht gefunden.");
+                using var updateEmployee = new SqliteCommand(
+                    @"UPDATE Employees SET EmployeeNumber = @number, FirstName = @firstName, LastName = @lastName
+                      WHERE EmployeeNumber = @original COLLATE NOCASE",
+                    connection, transaction);
+                AddEmployeeParameters(updateEmployee, employee, number);
+                updateEmployee.Parameters.AddWithValue("@original", originalEmployeeNumber.Trim());
+                if (updateEmployee.ExecuteNonQuery() != 1)
+                {
+                    throw new InvalidOperationException("Der Mitarbeiter wurde nicht gefunden.");
+                }
+
+                using var updateLogs = new SqliteCommand(
+                    "UPDATE TimeLogs SET EmployeeNumber = @number WHERE EmployeeNumber = @original COLLATE NOCASE",
+                    connection, transaction);
+                updateLogs.Parameters.AddWithValue("@number", number);
+                updateLogs.Parameters.AddWithValue("@original", originalEmployeeNumber.Trim());
+                updateLogs.ExecuteNonQuery();
+
+                renamed = originalEmployeeNumber.Trim();
+            }
+            else
+            {
+                using var insertEmployee = new SqliteCommand(
+                    "INSERT INTO Employees (EmployeeNumber, FirstName, LastName) VALUES (@number, @firstName, @lastName)",
+                    connection, transaction);
+                AddEmployeeParameters(insertEmployee, employee, number);
+                insertEmployee.ExecuteNonQuery();
             }
 
-            using var updateLogs = new SqliteCommand(
-                "UPDATE TimeLogs SET EmployeeNumber = @number WHERE EmployeeNumber = @original COLLATE NOCASE",
-                connection, transaction);
-            updateLogs.Parameters.AddWithValue("@number", number);
-            updateLogs.Parameters.AddWithValue("@original", originalEmployeeNumber.Trim());
-            updateLogs.ExecuteNonQuery();
-
-            renamedFrom = originalEmployeeNumber.Trim();
-        }
-        else
-        {
-            using var insertEmployee = new SqliteCommand(
-                "INSERT INTO Employees (EmployeeNumber, FirstName, LastName) VALUES (@number, @firstName, @lastName)",
-                connection, transaction);
-            AddEmployeeParameters(insertEmployee, employee, number);
-            insertEmployee.ExecuteNonQuery();
-        }
-
-        transaction.Commit();
+            transaction.Commit();
+            return renamed;
+        });
 
         if (makeCurrent ||
             (renamedFrom is not null &&
@@ -1545,32 +1580,34 @@ public class DatabaseHelper
 
     public void DeleteEmployee(string employeeNumber)
     {
-        using var connection = new SqliteConnection(_connectionString);
-        connection.Open();
-        using var transaction = connection.BeginTransaction();
-
-        using var countCommand = new SqliteCommand(
-            "SELECT COUNT(*) FROM TimeLogs WHERE EmployeeNumber = @number COLLATE NOCASE",
-            connection, transaction);
-        countCommand.Parameters.AddWithValue("@number", employeeNumber.Trim());
-        int timeLogCount = Convert.ToInt32(countCommand.ExecuteScalar());
-        if (timeLogCount > 0)
+        ExecuteWithLockRetry(() =>
         {
-            string entryLabel = timeLogCount == 1 ? "Zeiteintrag" : "Zeiteinträge";
-            throw new InvalidOperationException(
-                $"Der Mitarbeiter kann nicht gelöscht werden, da ihm {timeLogCount} {entryLabel} zugeordnet sind.");
-        }
+            using var connection = OpenConnection();
+            using var transaction = connection.BeginTransaction();
 
-        using var deleteCommand = new SqliteCommand(
-            "DELETE FROM Employees WHERE EmployeeNumber = @number COLLATE NOCASE",
-            connection, transaction);
-        deleteCommand.Parameters.AddWithValue("@number", employeeNumber.Trim());
-        if (deleteCommand.ExecuteNonQuery() != 1)
-        {
-            throw new InvalidOperationException("Der Mitarbeiter wurde nicht gefunden.");
-        }
+            using var countCommand = new SqliteCommand(
+                "SELECT COUNT(*) FROM TimeLogs WHERE EmployeeNumber = @number COLLATE NOCASE",
+                connection, transaction);
+            countCommand.Parameters.AddWithValue("@number", employeeNumber.Trim());
+            int timeLogCount = Convert.ToInt32(countCommand.ExecuteScalar());
+            if (timeLogCount > 0)
+            {
+                string entryLabel = timeLogCount == 1 ? "Zeiteintrag" : "Zeiteinträge";
+                throw new InvalidOperationException(
+                    $"Der Mitarbeiter kann nicht gelöscht werden, da ihm {timeLogCount} {entryLabel} zugeordnet sind.");
+            }
 
-        transaction.Commit();
+            using var deleteCommand = new SqliteCommand(
+                "DELETE FROM Employees WHERE EmployeeNumber = @number COLLATE NOCASE",
+                connection, transaction);
+            deleteCommand.Parameters.AddWithValue("@number", employeeNumber.Trim());
+            if (deleteCommand.ExecuteNonQuery() != 1)
+            {
+                throw new InvalidOperationException("Der Mitarbeiter wurde nicht gefunden.");
+            }
+
+            transaction.Commit();
+        });
 
         if (string.Equals(GetStoredEmployeeNumber(), employeeNumber.Trim(), StringComparison.OrdinalIgnoreCase))
         {
@@ -1617,13 +1654,56 @@ public class DatabaseHelper
         }
     }
 
+    private static bool IsTransientLockError(SqliteException ex) => ex.SqliteErrorCode is 5 or 6;
+
+    /// <summary>
+    /// Retries short-lived SQLite busy/locked contention without masking real database errors.
+    /// </summary>
+    internal static T ExecuteWithLockRetry<T>(Func<T> operation, int maxAttempts = 4, int initialDelayMs = 50)
+    {
+        int delayMs = initialDelayMs;
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return operation();
+            }
+            catch (SqliteException ex) when (attempt < maxAttempts && IsTransientLockError(ex))
+            {
+                Thread.Sleep(delayMs);
+                delayMs *= 2;
+            }
+        }
+    }
+
+    internal static void ExecuteWithLockRetry(Action operation, int maxAttempts = 4, int initialDelayMs = 50)
+    {
+        ExecuteWithLockRetry(() =>
+        {
+            operation();
+            return true;
+        }, maxAttempts, initialDelayMs);
+    }
+
+    private SqliteConnection OpenConnection() => OpenConnection(_connectionString);
+
+    private static SqliteConnection OpenConnection(string connectionString)
+    {
+        var connection = new SqliteConnection(connectionString);
+        connection.Open();
+        using var busyCommand = new SqliteCommand("PRAGMA busy_timeout = 5000;", connection);
+        busyCommand.ExecuteNonQuery();
+        return connection;
+    }
+
     private static string BuildConnectionString(string path, SqliteOpenMode mode, bool pooling = true)
     {
         return new SqliteConnectionStringBuilder
         {
             DataSource = path,
             Mode = mode,
-            Pooling = pooling
+            Pooling = pooling,
+            DefaultTimeout = 5
         }.ToString();
     }
 
