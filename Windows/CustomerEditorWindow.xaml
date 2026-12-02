@@ -5,7 +5,8 @@
         WindowStyle="None" AllowsTransparency="True"
         Background="Transparent" ResizeMode="NoResize"
         ShowInTaskbar="False" WindowStartupLocation="CenterOwner"
-        UseLayoutRounding="True">
+        UseLayoutRounding="True"
+        MouseLeftButtonDown="Window_MouseLeftButtonDown">
     <Border Background="White" CornerRadius="16" Padding="28"
             BorderBrush="#E5EAF0" BorderThickness="1">
         <Border.Effect>

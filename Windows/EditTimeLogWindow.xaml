@@ -1,4 +1,4 @@
-﻿<Window x:Class="Kronix.Windows.EditTimeLogWindow"
+<Window x:Class="Kronix.Windows.EditTimeLogWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Zeiteintrag bearbeiten"
@@ -6,7 +6,8 @@
         WindowStyle="None" AllowsTransparency="True"
         Background="Transparent" ResizeMode="NoResize"
         ShowInTaskbar="False" WindowStartupLocation="CenterOwner"
-        UseLayoutRounding="True">
+        UseLayoutRounding="True"
+        MouseLeftButtonDown="Window_MouseLeftButtonDown">
     <Window.Resources>
         <Style x:Key="EditorDatePickerStyle" TargetType="DatePicker">
             <Setter Property="Height" Value="40"/>

@@ -1,4 +1,6 @@
+using System;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 
@@ -23,6 +25,34 @@ public partial class AppMessageWindow : Window
     private void OkButton_Click(object sender, RoutedEventArgs e)
     {
         DialogResult = true;
+    }
+
+    private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Left)
+        {
+            if (e.OriginalSource is Visual visual)
+            {
+                DependencyObject? current = visual;
+                while (current != null && current != this)
+                {
+                    if (current is System.Windows.Controls.Primitives.ButtonBase)
+                    {
+                        return;
+                    }
+
+                    current = VisualTreeHelper.GetParent(current);
+                }
+            }
+
+            try
+            {
+                DragMove();
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
     }
 
     protected override void OnKeyDown(KeyEventArgs e)

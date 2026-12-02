@@ -1,9 +1,11 @@
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using Kronix.Database;
 using Kronix.Logging;
 
@@ -134,6 +136,37 @@ public partial class CustomerEditorWindow : Window
     private void CancelButton_Click(object sender, RoutedEventArgs e)
     {
         DialogResult = false;
+    }
+
+    private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Left)
+        {
+            if (e.OriginalSource is Visual visual)
+            {
+                DependencyObject? current = visual;
+                while (current != null && current != this)
+                {
+                    if (current is System.Windows.Controls.Primitives.TextBoxBase ||
+                        current is System.Windows.Controls.Primitives.ButtonBase ||
+                        current is DatePicker ||
+                        current is ComboBox)
+                    {
+                        return;
+                    }
+
+                    current = VisualTreeHelper.GetParent(current);
+                }
+            }
+
+            try
+            {
+                DragMove();
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
     }
 
     protected override void OnKeyDown(KeyEventArgs e)

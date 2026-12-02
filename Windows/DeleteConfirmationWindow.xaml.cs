@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using Kronix.Database;
 
 namespace Kronix.Windows;
@@ -60,6 +62,34 @@ public partial class DeleteConfirmationWindow : Window
     private void CancelButton_Click(object sender, RoutedEventArgs e)
     {
         DialogResult = false;
+    }
+
+    private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Left)
+        {
+            if (e.OriginalSource is Visual visual)
+            {
+                DependencyObject? current = visual;
+                while (current != null && current != this)
+                {
+                    if (current is System.Windows.Controls.Primitives.ButtonBase)
+                    {
+                        return;
+                    }
+
+                    current = VisualTreeHelper.GetParent(current);
+                }
+            }
+
+            try
+            {
+                DragMove();
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
